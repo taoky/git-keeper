@@ -1,4 +1,4 @@
-git-keeper (0.20251024.0-1) unstable; urgency=medium
+git-keeper (0.20251024.1) unstable; urgency=medium
 
   * Add Vcs-Browser and Vcs-Git to Debian control file (closes: #1132068).
   * Update std-version and remove Priority & Rules-Requires-Root in Debian
