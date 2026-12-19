@@ -2,22 +2,17 @@
 
 import argparse
 import configparser
-from enum import Enum
-from string import Template
-import subprocess
-from pathlib import Path
 import os
 import pwd
 import signal
+import subprocess
 import sys
-from typing import (
-    Any,
-    Collection,
-    Optional,
-    Sequence,
-    TypedDict,
-)
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
+from pathlib import Path
+from string import Template
+from typing import Any, TypedDict
 
 __VERSION__ = "0.20251024.0-1"
 
@@ -54,7 +49,7 @@ def make_table(data: Collection[Collection[Any]], headers: Sequence[str]) -> str
 # user email & name config
 class InnerUserConfigType(TypedDict):
     path: Path
-    user: Optional[str]
+    user: str | None
 
 
 UserConfigType = dict[str, InnerUserConfigType]
@@ -85,17 +80,17 @@ def _get_passthrough_envs() -> list[str]:
     if os.environ.get("SSH_AUTH_SOCK"):
         envs.append(f"SSH_AUTH_SOCK={os.environ['SSH_AUTH_SOCK']}")
     if USER_GITCONFIG_FILE.exists():
-        envs.append(f"GIT_CONFIG_GLOBAL={str(USER_GITCONFIG_FILE.absolute())}")
+        envs.append(f"GIT_CONFIG_GLOBAL={USER_GITCONFIG_FILE.absolute()!s}")
     return envs
 
 
 def _run_git_command(
     repo: Path,
     command: list[str],
-    sudo_user: Optional[str] = None,
+    sudo_user: str | None = None,
     raw: bool = False,
-    timeout: Optional[float] = None,
-) -> Optional[str]:
+    timeout: float | None = None,
+) -> str | None:
     git_command = ["git", "-C", str(repo)] + command
     if sudo_user:
         envs = _get_passthrough_envs()
@@ -131,8 +126,8 @@ def _run_git_command(
 def run_git_command(
     repo: Path,
     command: list[str],
-    sudo_user: Optional[str] = None,
-    timeout: Optional[float] = None,
+    sudo_user: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     return _run_git_command(repo, command, sudo_user, timeout=timeout)  # type: ignore
 
@@ -140,13 +135,13 @@ def run_git_command(
 def run_git_command_raw(
     repo: Path,
     command: list[str],
-    sudo_user: Optional[str] = None,
-    timeout: Optional[float] = None,
+    sudo_user: str | None = None,
+    timeout: float | None = None,
 ) -> None:
     _run_git_command(repo, command, sudo_user, raw=True, timeout=timeout)
 
 
-def get_sudo_user(repo: InnerUserConfigType, current_uid: int) -> Optional[str]:
+def get_sudo_user(repo: InnerUserConfigType, current_uid: int) -> str | None:
     username = repo.get("user")
     if username:
         uid = pwd.getpwnam(username).pw_uid
@@ -159,7 +154,7 @@ def get_sudo_user(repo: InnerUserConfigType, current_uid: int) -> Optional[str]:
     return None
 
 
-def compare_hashes(repo: Path, sudo_user: Optional[str]) -> tuple[str, str, str]:
+def compare_hashes(repo: Path, sudo_user: str | None) -> tuple[str, str, str]:
     local_hash = run_git_command(repo, ["rev-parse", "HEAD"], sudo_user=sudo_user)
     remote_hash = run_git_command(repo, ["rev-parse", "@{u}"], sudo_user=sudo_user)
     base_hash = run_git_command(
@@ -184,7 +179,7 @@ class RemoteType(Enum):
 
 
 def fetch_and_compare(
-    repo: Path, sudo_user: Optional[str], fetch: bool = True
+    repo: Path, sudo_user: str | None, fetch: bool = True
 ) -> LocalRemoteStatus:
     if fetch:
         _ = run_git_command(repo, ["fetch"], sudo_user=sudo_user, timeout=30)
@@ -206,7 +201,7 @@ def fetch_and_compare(
         return LocalRemoteStatus.DIVERGED
 
 
-def has_remote(repo: Path, sudo_user: Optional[str], push: bool = False) -> RemoteType:
+def has_remote(repo: Path, sudo_user: str | None, push: bool = False) -> RemoteType:
     remote = run_git_command(repo, ["remote"], sudo_user=sudo_user)
     remote = remote.strip()
     if len(remote) == 0:
@@ -225,7 +220,7 @@ def has_remote(repo: Path, sudo_user: Optional[str], push: bool = False) -> Remo
     return RemoteType.UNKNOWN
 
 
-def get_status(repo: Path, sudo_user: Optional[str]) -> tuple[int, int]:
+def get_status(repo: Path, sudo_user: str | None) -> tuple[int, int]:
     status_str = run_git_command(
         repo, ["status", "--porcelain=v1"], sudo_user=sudo_user
     )
@@ -246,7 +241,7 @@ def get_user_args(user_name: str, user_email: str) -> list[str]:
     return ["-c", f"user.name={user_name}", "-c", f"user.email={user_email}"]
 
 
-def find_git_toplevel() -> Optional[Path]:
+def find_git_toplevel() -> Path | None:
     try:
         p = Path.cwd()
         root_dev = p.stat().st_dev
@@ -257,7 +252,7 @@ def find_git_toplevel() -> Optional[Path]:
             if p == p.parent:
                 break
             p = p.parent
-    except Exception as e:
+    except OSError as e:
         # don't crash if we can't find git toplevel, just notice the user
         print("Error finding git toplevel:", e)
 
@@ -285,7 +280,7 @@ def status(
     no_fetch: bool,
     threads: int,
     # (dirty_template_path, clean_template_path)
-    motd_paths: Optional[tuple[Path, Path]] = None,
+    motd_paths: tuple[Path, Path] | None = None,
 ) -> None:
     if not repo_names:
         repo_names = list(config.keys())
@@ -447,7 +442,7 @@ def diff(repo: InnerUserConfigType, current_uid: int) -> None:
 
 
 def handle_user_config() -> tuple[str, str]:
-    def check_config(config_path: Path) -> Optional[configparser.ConfigParser]:
+    def check_config(config_path: Path) -> configparser.ConfigParser | None:
         parser = configparser.ConfigParser()
         if not parser.read(config_path):
             return None
@@ -499,14 +494,14 @@ def main(args: argparse.Namespace) -> None:
         git_keeper_config = dict(parser.items(".config"))
     # check if config is valid
     config: UserConfigType = {}
-    for repo_name in _config:
+    for repo_name, repo_config in _config.items():
         if repo_name == ".":
             print("A repo name of . is unsupported.")
             continue
-        config[repo_name] = {}  # type: ignore
-        config[repo_name]["path"] = Path(_config[repo_name]["path"])
-        if _config[repo_name].get("user"):
-            config[repo_name]["user"] = _config[repo_name]["user"]
+        config[repo_name] = {
+            "path": Path(repo_config["path"]),
+            "user": repo_config.get("user") or None,
+        }
         # sometimes the path in config, or cwd toplevel get, could be a symlink...
         # we need to resolve to make sure this case is covered.
         if (
