@@ -1,3 +1,17 @@
+git-keeper (0.20261219.0) unstable; urgency=medium
+
+  * Allow personal repositories and settings in ~/.git-keeper.conf.
+  * Support doas and run0 for switching users. Use runuser for MOTD
+    and move sudo from Depends to Recommends.
+  * Require Python 3.10 or later.
+  * Use git -C and handle repositories with no remote or multiple remotes.
+  * Update stale submodules even when the parent is up to date.
+  * Report configuration and repository errors and return a nonzero
+    exit status when a repository operation fails.
+  * Report changed files accurately and replace the MOTD file atomically.
+
+ -- Keyu Tao <taoky@ustclug.org>  Sat, 19 Dec 2026 23:49:45 +0800
+
 git-keeper (0.20251024.1) unstable; urgency=medium
 
   * Add Vcs-Browser and Vcs-Git to Debian control file (closes: #1132068).
