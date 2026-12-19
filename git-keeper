@@ -173,6 +173,7 @@ class LocalRemoteStatus(Enum):
     NEEDS_PULL = 2
     NEEDS_PUSH = 3
     DIVERGED = 4
+    NEEDS_SUBMODULE_UPDATE = 5
 
 
 class RemoteType(Enum):
@@ -189,6 +190,13 @@ def fetch_and_compare(
         _ = run_git_command(repo, ["fetch"], sudo_user=sudo_user, timeout=30)
     local_hash, remote_hash, base_hash = compare_hashes(repo, sudo_user)
     if local_hash == remote_hash:
+        # Always check if sudo_user is set as it might not have access to file.
+        if sudo_user or (repo / ".gitmodules").is_file():
+            submodules = run_git_command(
+                repo, ["submodule", "status", "--recursive"], sudo_user=sudo_user
+            )
+            if any(line.startswith(("+", "-")) for line in submodules.splitlines()):
+                return LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE
         return LocalRemoteStatus.UP_TO_DATE
     elif local_hash == base_hash:
         return LocalRemoteStatus.NEEDS_PULL
@@ -311,6 +319,8 @@ def status(
                     msg = "⬇️ needs pull"
                 elif lrstatus == LocalRemoteStatus.NEEDS_PUSH:
                     msg = "⬆️ needs push"
+                elif lrstatus == LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE:
+                    msg = "⬇️ needs submodule update"
                 else:
                     msg = "🔀 diverged"
                 remote_str = msg
@@ -366,6 +376,11 @@ def commit(
 
 def update(config: UserConfigType, current_uid: int, threads: int) -> None:
     def update_single(repo_name: str) -> None:
+        def update_submodules() -> None:
+            run_git_command(
+                repo_path, ["submodule", "update", "--init", "--recursive"], sudo_user
+            )
+
         try:
             repo = config[repo_name]
             sudo_user = get_sudo_user(repo, current_uid)
@@ -374,14 +389,11 @@ def update(config: UserConfigType, current_uid: int, threads: int) -> None:
             lrstatus = fetch_and_compare(repo_path, sudo_user)
             if lrstatus == LocalRemoteStatus.UP_TO_DATE:
                 return
+            elif lrstatus == LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE:
+                update_submodules()
             elif lrstatus == LocalRemoteStatus.NEEDS_PULL:
                 run_git_command(repo_path, ["pull"], sudo_user=sudo_user)
-                # update submodules, if any
-                run_git_command(
-                    repo_path,
-                    ["submodule", "update", "--init", "--recursive"],
-                    sudo_user=sudo_user,
-                )
+                update_submodules()
                 print(f"Pulled {repo_path}")
             elif lrstatus == LocalRemoteStatus.NEEDS_PUSH:
                 if push_remote == RemoteType.HTTP:
