@@ -116,7 +116,7 @@ email = me@example.com
 name = example
 ```
 
-git-keeper would ask your email if the file does not exist, and use username as name. You could override them in the config file. If `~/.git-keeper.conf` does not exist, git-keeper would try reading `~/.gitconfig` to see if `user.email` is set, and use it and `user.name` (or username).
+The `commit` and `vcs` commands read your identity from `[user]` in `~/.git-keeper.conf`. If the email is missing, git-keeper checks your global Git configuration. If neither provides an email, git-keeper prompts for one and saves it in `~/.git-keeper.conf`. The name defaults to your username. Other commands do not prompt for an email.
 
 When you launch git-keeper through `sudo`, `doas` or `run0`, it reads the original caller’s configuration regardless of the configured `privilege-command`.
 

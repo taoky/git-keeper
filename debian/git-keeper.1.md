@@ -57,7 +57,7 @@ motd-template-clean = /etc/git-keeper.d/motd-clean.tmpl
 
 `/etc/git-keeper.d/motd-dirty.tmpl` and `/etc/git-keeper.d/motd-clean.tmpl` are templates that uses Python PEP 292 format (Simpler String Substitutions). `motd-template-dirty` uses `$table` variable and `motd-template-clean` does not use any variable.
 
-Upon first run, git-keeper would ask for your email and use your username as name, unless `~/.gitconfig` or `~/.git-keeper.conf` is already configured.
+The `commit` and `vcs` commands read your identity from `[user]` in `~/.git-keeper.conf`. If the email is missing, git-keeper checks your global Git configuration. If neither provides an email, git-keeper prompts for one and saves it in `~/.git-keeper.conf`. The name defaults to your username. Other commands do not prompt for an email.
 
 The MOTD service and timer would only be enabled if `/etc/git-keeper.conf` exists.
 

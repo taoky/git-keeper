@@ -480,49 +480,86 @@ def diff(repo: InnerUserConfigType, privilege_command: PrivilegeCommand) -> None
         pass
 
 
-def handle_user_config() -> tuple[str, str]:
-    def check_config(config_path: Path) -> configparser.ConfigParser | None:
-        parser = configparser.ConfigParser()
-        if not parser.read(config_path):
-            return None
-        # The config should have ["user"]["email"] available
-        if "user" in parser.sections() and parser["user"].get("email"):
-            return parser
-        return None
+def global_git_value(key: str) -> str:
+    env = os.environ.copy()
+    if caller:
+        env["HOME"] = str(user_home)
+        env.pop("XDG_CONFIG_HOME", None)
+        env.pop("GIT_CONFIG_GLOBAL", None)
+    try:
+        result = subprocess.run(
+            ["git", "config", "--global", "--includes", "--get", key],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except (OSError, UnicodeError) as exc:
+        sys.exit(f"Cannot read Git configuration: {exc}")
+    if result.returncode == 1:
+        return ""
+    if result.returncode != 0:
+        sys.exit(f"Cannot read {key} from Git configuration")
+    return result.stdout.strip()
 
-    # ~/.git-keeper.conf first, and then ~/.gitconfig
-    parser = check_config(USER_CONFIG_FILE)
-    if not parser:
-        parser = check_config(USER_GITCONFIG_FILE)
-    if parser:
-        user_email = parser["user"]["email"]
-    else:
-        # ask for user email, save it to USER_CONFIG_FILE
-        user_email = input("Enter your email: ")
-        parser = configparser.ConfigParser()
-        parser["user"] = {"email": user_email}
-        with open(USER_CONFIG_FILE, "w", encoding="utf-8") as f:
+
+def save_email(parser: configparser.ConfigParser, email: str) -> None:
+    if not parser.has_section("user"):
+        parser.add_section("user")
+    parser["user"]["email"] = email
+    try:
+        with USER_CONFIG_FILE.open("w", encoding="utf-8") as f:
             parser.write(f)
+    except (OSError, configparser.Error) as exc:
+        sys.exit(f"Cannot save email to {USER_CONFIG_FILE}: {exc}")
+
+
+def handle_user_config() -> tuple[str, str]:
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        with USER_CONFIG_FILE.open(encoding="utf-8") as f:
+            parser.read_file(f)
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError, configparser.Error) as exc:
+        sys.exit(f"Cannot read {USER_CONFIG_FILE}: {exc}")
+
+    email = parser.get("user", "email", fallback="")
+    name = parser.get("user", "name", fallback="")
+    if not email:
+        email = global_git_value("user.email")
+        if not name:
+            name = global_git_value("user.name")
+    if not email:
+        try:
+            email = input("Enter your email: ").strip()
+        except EOFError:
+            sys.exit(
+                f"Set user.email in Git or add email under [user] in {USER_CONFIG_FILE}"
+            )
+        if not email:
+            sys.exit("Email cannot be empty")
+        save_email(parser, email)
         print(
             f"You can change your email (and name, if necessary) in {USER_CONFIG_FILE}"
         )
-    user_name = parser["user"].get("name", current_username)
-    return user_email, user_name
+    return email, name or current_username
 
 
 def main(args: argparse.Namespace) -> None:
-    if not args.config.exists():
-        sys.exit(f"Global config file {args.config} not found")
-
     parser = configparser.ConfigParser()
-    parser.read(args.config)
+    try:
+        with args.config.open(encoding="utf-8") as f:
+            parser.read_file(f)
+        _config = {
+            k: dict(parser.items(k)) for k in parser.sections() if k != ".config"
+        }
+        git_keeper_config = (
+            dict(parser.items(".config")) if parser.has_section(".config") else {}
+        )
+    except (OSError, UnicodeError, configparser.Error) as exc:
+        sys.exit(f"Cannot read config file {args.config}: {exc}")
     cwd_toplevel = find_git_toplevel()
-    _config = {k: dict(parser.items(k)) for k in parser.sections() if k != ".config"}
-    # use empty config dict when config does not have .config section
-    if not parser.has_section(".config"):
-        git_keeper_config = {}
-    else:
-        git_keeper_config = dict(parser.items(".config"))
     tool = git_keeper_config.get("privilege-command", "sudo")
     try:
         privilege_command = PrivilegeCommand(tool)
@@ -530,18 +567,14 @@ def main(args: argparse.Namespace) -> None:
         choices = ", ".join(item.value for item in PrivilegeCommand)
         sys.exit(f"Invalid privilege-command {tool!r}. Choose from {choices}.")
 
-    if args.command != "motd":
-        user_email, user_name = handle_user_config()
-    else:
-        # Make type checker happy
-        user_email, user_name = "", ""
-
     # check if config is valid
     config: UserConfigType = {}
     for repo_name, repo_config in _config.items():
         if repo_name == ".":
             print("A repo name of . is unsupported.", file=sys.stderr)
             continue
+        if not repo_config.get("path"):
+            sys.exit(f"Missing path in [{repo_name}] in {args.config}")
         path = Path(repo_config["path"])
         # run0 starts in /, so interpret relative paths before switching users.
         if args.command != "motd" and privilege_command == PrivilegeCommand.RUN0:
@@ -606,6 +639,7 @@ def main(args: argparse.Namespace) -> None:
         repo_name_check(repo_name, config)
 
         repo = config[repo_name]
+        user_email, user_name = handle_user_config()
         commit(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "update":
         repo_names = args.repos
@@ -627,6 +661,7 @@ def main(args: argparse.Namespace) -> None:
         # if you're inside somedir/ and don't change cwd here, git would not work as expected.
         if repo_name == ".":
             repo["path"] = Path.cwd()
+        user_email, user_name = handle_user_config()
         vcs(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "ls":
         print("\n".join(config.keys()))
