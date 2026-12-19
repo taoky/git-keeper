@@ -140,10 +140,15 @@ def run_git_command_raw(
 
 def get_target_user(repo: InnerUserConfigType) -> str | None:
     username = repo["user"]
-    if username:
-        return username if pwd.getpwnam(username).pw_uid != os.getuid() else None
-    uid = repo["path"].stat().st_uid
-    return pwd.getpwuid(uid).pw_name if uid != os.getuid() else None
+    try:
+        if username:
+            return username if pwd.getpwnam(username).pw_uid != os.getuid() else None
+        uid = repo["path"].stat().st_uid
+        return pwd.getpwuid(uid).pw_name if uid != os.getuid() else None
+    except (KeyError, OSError) as exc:
+        raise GitRuntimeError(
+            f"Cannot determine target user for {repo['path']}: {exc}", 1
+        ) from exc
 
 
 class PrivilegeCommand(Enum):
@@ -259,15 +264,14 @@ def find_git_toplevel() -> Path | None:
             p = p.parent
     except OSError as e:
         # don't crash if we can't find git toplevel, just notice the user
-        print("Error finding git toplevel:", e)
+        print("Error finding git toplevel:", e, file=sys.stderr)
 
     return None
 
 
 def repo_name_check(repo_name: str, config: UserConfigType) -> None:
     if not config.get(repo_name):
-        print(f"Repo {repo_name} not found in config")
-        sys.exit(1)
+        sys.exit(f"Repo {repo_name} not found in config")
 
 
 def repo_names_handle(repo_names: list[str], config: UserConfigType) -> None:
@@ -290,11 +294,12 @@ def status(
     if not repo_names:
         repo_names = list(config.keys())
 
-    def get_single_status(repo_name: str) -> tuple[Path, str, str, str]:
+    def get_single_status(repo_name: str) -> tuple[tuple[Path, str, str, str], bool]:
         repo = config[repo_name]
         repo_path = Path(repo["path"])
         status_str = "?"
         remote_str = "?"
+        success = True
 
         try:
             prefix = privilege_command.prefix(repo, motd=motd_paths is not None)
@@ -325,12 +330,14 @@ def status(
                     msg = "🔀 diverged"
                 remote_str = msg
         except GitRuntimeError as e:
-            print(e)
+            print(e, file=sys.stderr)
+            success = False
 
-        return (repo_path, repo_name, status_str, remote_str)
+        return (repo_path, repo_name, status_str, remote_str), success
 
     with ThreadPoolExecutor(max_workers=threads) as executor:
-        table = list(executor.map(get_single_status, repo_names))
+        results = list(executor.map(get_single_status, repo_names))
+    table = [row for row, _ in results]
 
     headers = ["Repo", "Name", "Status", "Remote"]
     if not motd_paths:
@@ -351,6 +358,9 @@ def status(
                     tmpl = Template(tmplf.read())
                 f.write(tmpl.substitute())
 
+    if not all(success for _, success in results):
+        sys.exit(1)
+
 
 def commit(
     repo: InnerUserConfigType,
@@ -370,14 +380,13 @@ def commit(
             prefix,
         )
     except GitRuntimeError as e:
-        print(e)
-        sys.exit(1)
+        sys.exit(str(e))
 
 
 def update(
     config: UserConfigType, privilege_command: PrivilegeCommand, threads: int
 ) -> None:
-    def update_single(repo_name: str) -> None:
+    def update_single(repo_name: str) -> bool:
         def update_submodules() -> None:
             run_git_command(
                 repo_path, ["submodule", "update", "--init", "--recursive"], prefix
@@ -390,7 +399,7 @@ def update(
             push_remote = has_remote(repo_path, prefix, push=True)
             lrstatus = fetch_and_compare(repo_path, prefix)
             if lrstatus == LocalRemoteStatus.UP_TO_DATE:
-                return
+                return True
             elif lrstatus == LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE:
                 update_submodules()
             elif lrstatus == LocalRemoteStatus.NEEDS_PULL:
@@ -400,16 +409,21 @@ def update(
             elif lrstatus == LocalRemoteStatus.NEEDS_PUSH:
                 if push_remote == RemoteType.HTTP:
                     print(f"Repo {repo_path} has HTTP remote, skipping push")
-                    return
+                    return True
                 run_git_command(repo_path, ["push"], prefix)
                 print(f"Pushed {repo_path}")
             elif lrstatus == LocalRemoteStatus.DIVERGED:
                 print(f"Repo {repo_path} has diverged (requires manual intervention)")
         except GitRuntimeError as e:
-            print(e)
+            print(e, file=sys.stderr)
+            return False
+        return True
 
     with ThreadPoolExecutor(max_workers=threads) as executor:
-        executor.map(update_single, config.keys())
+        # Consume every result before checking for failures so no pending jobs are cancelled.
+        results = list(executor.map(update_single, config))
+    if not all(results):
+        sys.exit(1)
 
 
 def vcs(
@@ -428,8 +442,7 @@ def vcs(
             prefix,
         )
     except GitRuntimeError as e:
-        print(e)
-        sys.exit(1)
+        sys.exit(str(e))
 
 
 def diff(repo: InnerUserConfigType, privilege_command: PrivilegeCommand) -> None:
@@ -442,8 +455,7 @@ def diff(repo: InnerUserConfigType, privilege_command: PrivilegeCommand) -> None
         # 2. Show git diff HEAD output
         run_git_command_raw(repo_path, ["diff", "HEAD"], prefix)
     except GitRuntimeError as e:
-        print(e)
-        sys.exit(1)
+        sys.exit(str(e))
     except KeyboardInterrupt:
         pass
 
@@ -480,8 +492,7 @@ def handle_user_config() -> tuple[str, str]:
 
 def main(args: argparse.Namespace) -> None:
     if not args.config.exists():
-        print(f"Global config file {args.config} not found")
-        sys.exit(1)
+        sys.exit(f"Global config file {args.config} not found")
 
     parser = configparser.ConfigParser()
     parser.read(args.config)
@@ -509,7 +520,7 @@ def main(args: argparse.Namespace) -> None:
     config: UserConfigType = {}
     for repo_name, repo_config in _config.items():
         if repo_name == ".":
-            print("A repo name of . is unsupported.")
+            print("A repo name of . is unsupported.", file=sys.stderr)
             continue
         path = Path(repo_config["path"])
         # run0 starts in /, so interpret relative paths before switching users.
@@ -557,10 +568,9 @@ def main(args: argparse.Namespace) -> None:
             )
         )
         if not tmpl_dirty_path.exists() or not tmpl_clean_path.exists():
-            print(
+            sys.exit(
                 f"MOTD template files ({tmpl_dirty_path} or {tmpl_clean_path}) not found, please check your config"
             )
-            sys.exit(1)
         all_repos: list[str] = []
         repo_names_handle(all_repos, config)
         status(
