@@ -32,7 +32,9 @@ Please make sure:
 
     So you could use `gitkp` same as how you use `git` before.
 
-The file `/etc/git-keeper.conf` is used to specify which git repositories to track. It is in INI format:
+By default, git-keeper reads `/etc/git-keeper.conf` followed by `~/.git-keeper.conf`.
+
+For example, the system file can contain:
 
 ```ini
 [repo_name]
@@ -47,7 +49,24 @@ path = /path/to/repo
 user = someuser
 ```
 
-The optional [.config] section configures git-keeper itself.
+For a personal setup, create `~/.git-keeper.conf` with entries such as:
+
+```ini
+[user]
+email = alice@example.org
+
+[dotfiles]
+path = ~/dotfiles
+
+[repo_name]
+path = ~/repo
+```
+
+If both files exist, the personal `[repo_name]` replaces the entire system entry, including its `user` setting. Different names across files must resolve to different repository paths. Only the personal file reserves `[user]` for identity and expands `~/` in repository paths. Other relative paths use the current working directory.
+
+The `motd` command and invocations through `sudo`, `doas` or `run0` default to the system file alone. Direct root logins load both files for ordinary commands. Use `git-keeper -c ~/.git-keeper.conf status` to select just the personal file. An explicit `-c FILE` selects only that file for repositories and settings, including for `motd`. Commit identity still comes from the original caller.
+
+The optional `[.config]` section configures git-keeper itself. Personal options override system options individually.
 
 ```ini
 [.config]

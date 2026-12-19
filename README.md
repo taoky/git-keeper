@@ -24,7 +24,7 @@ sudo chmod +x /usr/local/bin/git-keeper
 sudo ln -s /usr/local/bin/git-keeper /usr/local/bin/git-kp
 ```
 
-And then create `/etc/git-keeper.conf` with repos you need to track.
+Create `~/.git-keeper.conf` for personal repositories or `/etc/git-keeper.conf` for system-wide repositories. See the [configuration examples](#config-example).
 
 If you're using bash, you could download the completion script:
 
@@ -49,24 +49,29 @@ sudo systemctl enable --now git-keeper-motd.timer
 
 ```console
 $ git-keeper help
-usage: Track git repos [-h] [--config CONFIG] [--parallel PARALLEL] {status,commit,update,vcs,ls,diff,help} ...
+usage: git-keeper [-h] [--config CONFIG] [--parallel PARALLEL] [--version]
+                  {status,commit,update,vcs,ls,diff,motd,help} ...
+
+Tracks specified git repos for sysadmins.
 
 positional arguments:
-  {status,commit,update,vcs,ls,diff,help}
+  {status,commit,update,vcs,ls,diff,motd,help}
     status              Show status of repo(s)
-    commit              Add all and commit changes in repo(s) on behalf of current user
+    commit              Add all and commit changes in repo(s) on behalf of
+                        current user
     update              Push/pull repo(s) with remote
     vcs                 Run a git command on repo(s)
     ls                  Just list all repos
     diff                Show changes in given repo
+    motd                Generate MOTD output
     help                Show help
 
 options:
   -h, --help            show this help message and exit
-  --config CONFIG, -c CONFIG
-                        Path to config file
-  --parallel PARALLEL, -p PARALLEL
+  --config, -c CONFIG   Use only this file for repositories and settings
+  --parallel, -p PARALLEL
                         Threads to use for status and update commands
+  --version, -v         show program's version number and exit
 ```
 
 `PARALLEL` defaults to 8.
@@ -84,6 +89,8 @@ sudo find / -name .git -type d -xdev 2>/dev/null
 ```
 
 ## Config example
+
+You can use either file alone. By default, git-keeper reads the system file first and then adds your personal repositories. If both files are missing, the command fails. A file with no repositories gives an empty list.
 
 ### `/etc/git-keeper.conf`
 
@@ -114,11 +121,29 @@ By default git-keeper would try to get the owner of specified folder and use it 
 [user]
 email = me@example.com
 name = example
+
+[dotfiles]
+path = ~/dotfiles
+
+[repos]
+path = ~/repos
+
+[.config]
+privilege-command = doas
 ```
+
+With both examples, `git-keeper ls` lists `rsyncd`, `systemd-network`, `repos` and
+`dotfiles` (plus `.` inside a configured repository). The personal `[repos]` section replaces the entire system section, so Git runs as the owner of `~/repos` without inheriting `user = mirror`. Options in `[.config]` override individual system settings. Different names in different files cannot refer to the same resolved repository path.
+
+Only the personal file reserves `[user]` for your identity and expands `~/` in repository paths. Other relative paths are relative to the working directory.
+
+- Use `git-keeper -c /etc/git-keeper.conf status` for system repositories alone, or `git-keeper -c ~/.git-keeper.conf status` for personal repositories alone.
+- When launched through `sudo`, `doas` or `run0`, git-keeper loads only system repositories and settings by default. A direct root login also reads root's personal file.
+- `git-keeper motd` defaults to the system file. An explicit `-c FILE` selects only that file for repositories and settings for every command, including MOTD.
 
 The `commit` and `vcs` commands read your identity from `[user]` in `~/.git-keeper.conf`. If the email is missing, git-keeper checks your global Git configuration. If neither provides an email, git-keeper prompts for one and saves it in `~/.git-keeper.conf`. The name defaults to your username. Other commands do not prompt for an email.
 
-When you launch git-keeper through `sudo`, `doas` or `run0`, it reads the original caller’s configuration regardless of the configured `privilege-command`.
+When you launch git-keeper through `sudo`, `doas` or `run0`, it uses the original caller's commit identity even with `-c`.
 
 ## Practice of SSH deploy key
 

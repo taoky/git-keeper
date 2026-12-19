@@ -74,6 +74,8 @@ else:
 
 user_home = Path(caller.pw_dir) if caller else Path.home()
 current_username = (caller or pwd.getpwuid(os.getuid())).pw_name
+
+SYSTEM_CONFIG_FILE = Path("/etc/git-keeper.conf")
 USER_CONFIG_FILE = user_home / ".git-keeper.conf"
 USER_GITCONFIG_FILE = user_home / ".gitconfig"
 
@@ -524,15 +526,32 @@ def save_email(parser: configparser.ConfigParser, email: str) -> None:
         sys.exit(f"Cannot save email to {USER_CONFIG_FILE}: {exc}")
 
 
-def handle_user_config() -> tuple[str, str]:
-    parser = configparser.ConfigParser(interpolation=None)
+def read_config(
+    path: Path, *, personal: bool, optional: bool
+) -> configparser.ConfigParser | None:
+    parser = (
+        configparser.ConfigParser(interpolation=None)
+        if personal
+        else configparser.ConfigParser()
+    )
     try:
-        with USER_CONFIG_FILE.open(encoding="utf-8") as f:
+        with path.open(encoding="utf-8") as f:
             parser.read_file(f)
     except FileNotFoundError:
-        pass
+        if optional:
+            return None
+        sys.exit(f"Config file {path} not found")
     except (OSError, UnicodeError, configparser.Error) as exc:
-        sys.exit(f"Cannot read {USER_CONFIG_FILE}: {exc}")
+        sys.exit(f"Cannot read config file {path}: {exc}")
+    return parser
+
+
+def handle_user_config(parser: configparser.ConfigParser | None) -> tuple[str, str]:
+    # Only the original user file may be written back, never the merged configuration.
+    if parser is None:
+        parser = read_config(USER_CONFIG_FILE, personal=True, optional=True)
+    if parser is None:
+        parser = configparser.ConfigParser(interpolation=None)
 
     email = parser.get("user", "email", fallback="")
     name = parser.get("user", "name", fallback="")
@@ -556,54 +575,114 @@ def handle_user_config() -> tuple[str, str]:
     return email, name or current_username
 
 
-def main(args: argparse.Namespace) -> None:
-    parser = configparser.ConfigParser()
-    try:
-        with args.config.open(encoding="utf-8") as f:
-            parser.read_file(f)
-        _config = {
-            k: dict(parser.items(k)) for k in parser.sections() if k != ".config"
-        }
-        git_keeper_config = (
-            dict(parser.items(".config")) if parser.has_section(".config") else {}
+class LoadedConfig(NamedTuple):
+    repos: UserConfigType
+    options: dict[str, str]
+    privilege_command: PrivilegeCommand
+    user_parser: configparser.ConfigParser | None
+
+
+def config_sources(explicit: Path | None, motd: bool) -> list[tuple[Path, bool]]:
+    if explicit is not None:
+        personal = explicit == USER_CONFIG_FILE or (
+            explicit != SYSTEM_CONFIG_FILE
+            and explicit.resolve() == USER_CONFIG_FILE.resolve()
         )
-    except (OSError, UnicodeError, configparser.Error) as exc:
-        sys.exit(f"Cannot read config file {args.config}: {exc}")
+        return [(explicit, personal)]
+    if motd or caller is not None:
+        return [(SYSTEM_CONFIG_FILE, False)]
+    return [(SYSTEM_CONFIG_FILE, False), (USER_CONFIG_FILE, True)]
+
+
+def parse_repos(
+    parser: configparser.ConfigParser, source: Path, personal: bool
+) -> UserConfigType:
+    repos: UserConfigType = {}
+    for name in parser.sections():
+        if name == ".config" or (personal and name == "user"):
+            continue
+        if name == ".":
+            print(f"Ignoring reserved repo name . in {source}", file=sys.stderr)
+            continue
+        value = parser.get(name, "path", fallback="")
+        if not value:
+            sys.exit(f"Missing path in [{name}] in {source}")
+        path = Path(value)
+        if personal and value.startswith("~/"):
+            path = user_home.joinpath(*path.parts[1:])
+        repos[name] = {
+            "path": path,
+            "user": parser.get(name, "user", fallback=None) or None,
+        }
+    return repos
+
+
+def prepare_repos(
+    repos: UserConfigType, origins: dict[str, Path], *, absolute: bool
+) -> None:
     cwd_toplevel = find_git_toplevel()
-    tool = git_keeper_config.get("privilege-command", "sudo")
+    cwd_path = cwd_toplevel.resolve() if cwd_toplevel else None
+    seen: dict[Path, str] = {}
+    current = None
+    for name, repo in repos.items():
+        if absolute:
+            repo["path"] = repo["path"].absolute()
+        resolved = repo["path"].resolve()
+        previous = seen.setdefault(resolved, name)
+        if origins[previous] != origins[name]:
+            sys.exit(
+                f"Duplicate repository {resolved}: [{previous}] in {origins[previous]} and [{name}] in {origins[name]}"
+            )
+        if cwd_toplevel and resolved == cwd_path:
+            current = InnerUserConfigType(path=cwd_toplevel, user=repo["user"])
+    if current is not None:
+        repos["."] = current
+
+
+def load_config(explicit: Path | None, *, motd: bool) -> LoadedConfig:
+    sources = config_sources(explicit, motd)
+    repos: UserConfigType = {}
+    origins: dict[str, Path] = {}
+    options: dict[str, str] = {}
+    user_parser = None
+    found = False
+    for source, personal in sources:
+        parser = read_config(source, personal=personal, optional=len(sources) > 1)
+        if parser is None:
+            continue
+        found = True
+        if personal:
+            user_parser = parser
+        try:
+            if parser.has_section(".config"):
+                options.update(parser.items(".config"))
+            layer = parse_repos(parser, source, personal)
+        except configparser.Error as exc:
+            sys.exit(f"Cannot read config file {source}: {exc}")
+        # Replace whole sections so a previous user override cannot leak into a new path.
+        repos.update(layer)
+        origins.update(dict.fromkeys(layer, source))
+
+    if not found:
+        sys.exit(f"No config file found in {SYSTEM_CONFIG_FILE} or {USER_CONFIG_FILE}")
+
+    tool = options.get("privilege-command", "sudo")
     try:
         privilege_command = PrivilegeCommand(tool)
     except ValueError:
         choices = ", ".join(item.value for item in PrivilegeCommand)
         sys.exit(f"Invalid privilege-command {tool!r}. Choose from {choices}.")
 
-    # check if config is valid
-    config: UserConfigType = {}
-    for repo_name, repo_config in _config.items():
-        if repo_name == ".":
-            print("A repo name of . is unsupported.", file=sys.stderr)
-            continue
-        if not repo_config.get("path"):
-            sys.exit(f"Missing path in [{repo_name}] in {args.config}")
-        path = Path(repo_config["path"])
-        # run0 starts in /, so interpret relative paths before switching users.
-        if args.command != "motd" and privilege_command == PrivilegeCommand.RUN0:
-            path = path.absolute()
-        config[repo_name] = {
-            "path": path,
-            "user": repo_config.get("user") or None,
-        }
-        # sometimes the path in config, or cwd toplevel get, could be a symlink...
-        # we need to resolve to make sure this case is covered.
-        if (
-            cwd_toplevel
-            and config[repo_name]["path"].resolve() == cwd_toplevel.resolve()
-        ):
-            config["."] = {
-                "path": cwd_toplevel,
-                "user": config[repo_name].get("user"),
-            }
+    prepare_repos(
+        repos, origins, absolute=not motd and privilege_command == PrivilegeCommand.RUN0
+    )
+    return LoadedConfig(repos, options, privilege_command, user_parser)
 
+
+def main(args: argparse.Namespace) -> None:
+    config, git_keeper_config, privilege_command, user_parser = load_config(
+        args.config, motd=args.command == "motd"
+    )
     threads = args.parallel
 
     repo_names: list[str]
@@ -649,7 +728,7 @@ def main(args: argparse.Namespace) -> None:
         repo_name_check(repo_name, config)
 
         repo = config[repo_name]
-        user_email, user_name = handle_user_config()
+        user_email, user_name = handle_user_config(user_parser)
         commit(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "update":
         repo_names = args.repos
@@ -671,7 +750,7 @@ def main(args: argparse.Namespace) -> None:
         # if you're inside somedir/ and don't change cwd here, git would not work as expected.
         if repo_name == ".":
             repo["path"] = Path.cwd()
-        user_email, user_name = handle_user_config()
+        user_email, user_name = handle_user_config(user_parser)
         vcs(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "ls":
         print("\n".join(config.keys()))
@@ -690,8 +769,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--config",
         "-c",
-        help="Path to config file",
-        default="/etc/git-keeper.conf",
+        help="Use only this file for repositories and settings",
         type=Path,
     )
     parser.add_argument(
