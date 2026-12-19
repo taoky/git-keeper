@@ -90,7 +90,7 @@ sudo find / -name .git -type d -xdev 2>/dev/null
 ```ini
 [.config]
 # Use sudo (default), doas or run0 to switch users.
-# Motd service uses root, so would always uses runuser.
+# The MOTD service runs as root and uses runuser to switch users.
 privilege-command = sudo
 motd-template-dirty = /etc/git-keeper.d/motd-dirty.tmpl
 motd-template-clean = /etc/git-keeper.d/motd-clean.tmpl
@@ -132,8 +132,8 @@ However, GitHub does not support to use a same deploy key for multiple repositor
     cd .git
     # RSA key pair
     ssh-keygen -f ./id_rsa -t rsa -b 4096 -N ""
-    # or ED25519 key pair
-    ssh-keygen -f ./id_ed25519 -t ed25519 -N ""
+    # or ecdsa-sha2-nistp384 key pair
+    # ssh-keygen -f ./id_ecdsa -t ecdsa -b 384 -N ""
     ```
 
 2. Update `.git/config` like this:
@@ -143,8 +143,8 @@ However, GitHub does not support to use a same deploy key for multiple repositor
         # ...
         # RSA key pair
         sshCommand = ssh -i .git/id_rsa
-        # or ED25519 key pair
-        sshCommand = ssh -i .git/id_ed25519
+        # or ecdsa-sha2-nistp384 key pair
+        # sshCommand = ssh -i .git/id_ecdsa
     ```
 
-3. Add public key (`id_rsa.pub` or `id_ed25519.pub`) to the repository's deploy keys.
+3. Add public key (`id_rsa.pub` or `id_ecdsa.pub`) to the repository's deploy keys.

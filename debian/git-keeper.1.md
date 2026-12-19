@@ -1,4 +1,4 @@
-git-keeper 1 "September 2025" git-keeper "User Manual"
+git-keeper 1 "December 2026" git-keeper "User Manual"
 =====================================================
 
 # NAME
@@ -19,9 +19,10 @@ git-keeper also provides an optional systemd service and timer, to help display 
 
 Please make sure:
 
-1. Users running git-keeper have read and write access through `sudo` (`NOPASSWD` is **required**) for git repositories specified in the config file.
-    - **git-keeper is aware of `sudo` as it uses `SUDO_USER` environment variable to determine which user to run git commands as**. Other elevated privilege methods (like `su`, `doas`, `pkexec`, `run0`, etc.) are not supported.
-2. Repositories needed to be pushed to remote are set up with **SSH** deploy keys. git-keeper would NOT try pushing repos using HTTPS.
+1. Users running git-keeper must either own the repositories or be authorized to run Git as the repository owners using sudo, doas or run0.
+    - When invoked through sudo, doas or run0, git-keeper identifies the original user through environment variables set by these tools.
+    - Non-interactive authentication is recommended, especially when operating on multiple repositories in parallel.
+2. git-keeper skips pushing to HTTP(S) URLs to avoid interactive authentication. SSH deploy keys are recommended for repositories that require automatic pushes.
     - Read **EXAMPLE: SSH DEPLOY TRICKS** below for details, especially if you are using GitHub.
 3. It's recommended to set up alias:
 
@@ -46,14 +47,18 @@ path = /path/to/repo
 user = someuser
 ```
 
-For motd functionality, you can add a special section `[.config]` to configure git-keeper itself:
+The optional [.config] section configures git-keeper itself.
 
 ```ini
 [.config]
-# .config is a special case that used to configure git-keeper itself
+# Use sudo (default), doas or run0 to switch users.
+# The MOTD service runs as root and uses runuser to switch users.
+privilege-command = sudo
 motd-template-dirty = /etc/git-keeper.d/motd-dirty.tmpl
 motd-template-clean = /etc/git-keeper.d/motd-clean.tmpl
 ```
+
+`privilege-command` supports `sudo`, `doas` and `run0`. `doas` and `run0` support is EXPERIMENTAL.
 
 `/etc/git-keeper.d/motd-dirty.tmpl` and `/etc/git-keeper.d/motd-clean.tmpl` are templates that uses Python PEP 292 format (Simpler String Substitutions). `motd-template-dirty` uses `$table` variable and `motd-template-clean` does not use any variable.
 
@@ -112,27 +117,30 @@ For your information, you can create a deploy key for each repository with follo
 
 1. Create a SSH key pair inside the `.git` directory of the repository.
 
-    ```bash
+    ```
     cd .git
     # RSA key pair
     ssh-keygen -f ./id_rsa -t rsa -b 4096 -N ""
-    # or ED25519 key pair
-    ssh-keygen -f ./id_ed25519 -t ed25519 -N ""
+    # or ecdsa-sha2-nistp384 key pair
+    # ssh-keygen -f ./id_ecdsa -t ecdsa -b 384 -N ""
     ```
 
 2. Update `.git/config` like this:
 
-    ```ini
+    ```
     [core]
         # ...
         # RSA key pair
         sshCommand = ssh -i .git/id_rsa
-        # or ED25519 key pair
-        sshCommand = ssh -i .git/id_ed25519
+        # or ecdsa-sha2-nistp384 key pair
+        # sshCommand = ssh -i .git/id_ecdsa
     ```
 
-3. Add public key (`id_rsa.pub` or `id_ed25519.pub`) to the repository's deploy keys.
+3. Add public key (`id_rsa.pub` or `id_ecdsa.pub`) to the repository's deploy keys.
 
 # HISTORY
 
-October 2025, Originally compiled by Keyu Tao (taoky@ustclug.org)
+- December 2026:
+  - Added doas & run0 support.
+  - Replaced SSH deploy key example from ed25519 to ecdsa (nistp384).
+- October 2025, Originally compiled by Keyu Tao (taoky@ustclug.org)
