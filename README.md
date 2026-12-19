@@ -2,7 +2,7 @@
 
 Works like etckeeper, but tracks git repos specified instead of just `/etc`.
 
-No third-party dependencies required. Python >= 3.9 (as the one for Debian 11). It's expected for this script to run in supported Ubuntu LTS and Debian (5 years, ESM and ELTS excluded).
+No third-party dependencies required. Python >= 3.10 (as the one for Ubuntu 22.04). It's expected for this script to run in supported Ubuntu LTS and Debian (5 years, ESM and ELTS excluded).
 
 As `gitkeeper` conflicts with `mrb`, it's renamed to `git-keeper` now.
 
