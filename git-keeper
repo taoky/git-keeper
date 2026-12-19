@@ -250,16 +250,15 @@ def has_http_push_url(repo: Path, prefix: Sequence[str], remote: str) -> bool:
 def get_status(repo: Path, prefix: Sequence[str]) -> tuple[int, int]:
     status_str = run_git_command(repo, ["status", "--porcelain=v1"], prefix)
     untracked = 0
-    staged = 0
+    changed = 0
     for line in status_str.split("\n"):
         if not line:
             continue
-        status_str = line[:2]
-        if status_str == "??":
+        if line.startswith("??"):
             untracked += 1
         else:
-            staged += 1
-    return (untracked, staged)
+            changed += 1
+    return (untracked, changed)
 
 
 def get_user_args(user_name: str, user_email: str) -> list[str]:
@@ -318,9 +317,9 @@ def status(
 
         try:
             prefix = privilege_command.prefix(repo, motd=motd_paths is not None)
-            untracked, staged = get_status(repo_path, prefix)
-            if untracked or staged:
-                status_str = f"❗ {staged} staged, {untracked} untracked"
+            untracked, changed = get_status(repo_path, prefix)
+            if untracked or changed:
+                status_str = f"❗ {changed} changed, {untracked} untracked"
             else:
                 status_str = "✅ clean"
 
