@@ -7,14 +7,25 @@ import pwd
 import signal
 import subprocess
 import sys
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from string import Template
-from typing import Any, NamedTuple, TypedDict
+from typing import IO, Any, NamedTuple, TypedDict
 
 __VERSION__ = "0.20251024.0-1"
+
+
+@contextmanager
+def overwrite(
+    file_path: Path, mode: str = "w", tmp_suffix: str = ".tmp"
+) -> Generator[IO[Any], None, None]:
+    tmp_path = file_path.parent / (file_path.name + tmp_suffix)
+    with open(tmp_path, mode) as tmp_file:
+        yield tmp_file
+    tmp_path.rename(file_path)
 
 
 def make_table(data: Collection[Collection[Any]], headers: Sequence[str]) -> str:
@@ -356,7 +367,7 @@ def status(
     if not motd_paths:
         print(make_table(table, headers=headers))
     else:
-        with open("/run/git-keeper.motd", "w", encoding="utf-8") as f:
+        with overwrite(Path("/run/git-keeper.motd"), "w") as f:
             # Filter clean and up-to-date repos
             for i in range(len(table) - 1, -1, -1):
                 _, _, status_str, remote_str = table[i]
