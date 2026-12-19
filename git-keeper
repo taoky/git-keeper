@@ -53,14 +53,18 @@ class InnerUserConfigType(TypedDict):
 
 
 UserConfigType = dict[str, InnerUserConfigType]
-if os.environ.get("SUDO_USER"):
-    user_home = Path(pwd.getpwuid(int(os.environ["SUDO_UID"])).pw_dir)
+caller: pwd.struct_passwd | None
+if os.environ.get("SUDO_USER") and os.environ.get("SUDO_UID"):
+    caller = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+elif os.environ.get("DOAS_USER"):
+    caller = pwd.getpwnam(os.environ["DOAS_USER"])
 else:
-    user_home = Path.home()
+    caller = None
+
+user_home = Path(caller.pw_dir) if caller else Path.home()
+current_username = (caller or pwd.getpwuid(os.getuid())).pw_name
 USER_CONFIG_FILE = user_home / ".git-keeper.conf"
 USER_GITCONFIG_FILE = user_home / ".gitconfig"
-
-current_username = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
 
 
 class GitRuntimeError(RuntimeError):
@@ -87,22 +91,11 @@ def _get_passthrough_envs() -> list[str]:
 def _run_git_command(
     repo: Path,
     command: list[str],
-    sudo_user: str | None = None,
+    prefix: Sequence[str] = (),
     raw: bool = False,
     timeout: float | None = None,
 ) -> str | None:
-    git_command = ["git", "-C", str(repo)] + command
-    if sudo_user:
-        envs = _get_passthrough_envs()
-        command = [
-            "sudo",
-            "-u",
-            sudo_user,
-            "env",
-            *envs,
-        ] + git_command
-    else:
-        command = git_command
+    command = [*prefix, "git", "-C", str(repo), *command]
     try:
         if not raw:
             p = subprocess.run(
@@ -110,6 +103,10 @@ def _run_git_command(
             )
         else:
             p = subprocess.run(command, timeout=timeout, check=False)
+    except OSError as exc:
+        raise GitRuntimeError(
+            f"Cannot execute {command[0]} for {repo}: {exc}", 1
+        ) from exc
     except subprocess.TimeoutExpired as exc:
         raise GitRuntimeError(
             f"Timeout running {command} on {repo}", -signal.SIGKILL
@@ -126,40 +123,52 @@ def _run_git_command(
 def run_git_command(
     repo: Path,
     command: list[str],
-    sudo_user: str | None = None,
+    prefix: Sequence[str] = (),
     timeout: float | None = None,
 ) -> str:
-    return _run_git_command(repo, command, sudo_user, timeout=timeout)  # type: ignore
+    return _run_git_command(repo, command, prefix, timeout=timeout)  # type: ignore
 
 
 def run_git_command_raw(
     repo: Path,
     command: list[str],
-    sudo_user: str | None = None,
+    prefix: Sequence[str] = (),
     timeout: float | None = None,
 ) -> None:
-    _run_git_command(repo, command, sudo_user, raw=True, timeout=timeout)
+    _run_git_command(repo, command, prefix, raw=True, timeout=timeout)
 
 
-def get_sudo_user(repo: InnerUserConfigType, current_uid: int) -> str | None:
-    username = repo.get("user")
+def get_target_user(repo: InnerUserConfigType) -> str | None:
+    username = repo["user"]
     if username:
-        uid = pwd.getpwnam(username).pw_uid
-        if uid != current_uid:
-            return username
-        return None
-    uid = Path(repo["path"]).stat().st_uid
-    if uid != current_uid:
-        return pwd.getpwuid(uid).pw_name
-    return None
+        return username if pwd.getpwnam(username).pw_uid != os.getuid() else None
+    uid = repo["path"].stat().st_uid
+    return pwd.getpwuid(uid).pw_name if uid != os.getuid() else None
 
 
-def compare_hashes(repo: Path, sudo_user: str | None) -> tuple[str, str, str]:
-    local_hash = run_git_command(repo, ["rev-parse", "HEAD"], sudo_user=sudo_user)
-    remote_hash = run_git_command(repo, ["rev-parse", "@{u}"], sudo_user=sudo_user)
-    base_hash = run_git_command(
-        repo, ["merge-base", "HEAD", "@{u}"], sudo_user=sudo_user
-    )
+class PrivilegeCommand(Enum):
+    SUDO = "sudo"
+    DOAS = "doas"
+    RUN0 = "run0"
+
+    def prefix(self, repo: InnerUserConfigType, *, motd: bool = False) -> list[str]:
+        target_user = get_target_user(repo)
+        if target_user is None:
+            return []
+
+        if motd:
+            command = ["runuser", "-u", target_user, "--"]
+        elif self == PrivilegeCommand.RUN0:
+            command = [self.value, f"--user={target_user}", "--chdir=/"]
+        else:
+            command = [self.value, "-u", target_user]
+        return [*command, "env", *_get_passthrough_envs()]
+
+
+def compare_hashes(repo: Path, prefix: Sequence[str]) -> tuple[str, str, str]:
+    local_hash = run_git_command(repo, ["rev-parse", "HEAD"], prefix)
+    remote_hash = run_git_command(repo, ["rev-parse", "@{u}"], prefix)
+    base_hash = run_git_command(repo, ["merge-base", "HEAD", "@{u}"], prefix)
     return local_hash, remote_hash, base_hash
 
 
@@ -179,16 +188,16 @@ class RemoteType(Enum):
 
 
 def fetch_and_compare(
-    repo: Path, sudo_user: str | None, fetch: bool = True
+    repo: Path, prefix: Sequence[str], fetch: bool = True
 ) -> LocalRemoteStatus:
     if fetch:
-        _ = run_git_command(repo, ["fetch"], sudo_user=sudo_user, timeout=30)
-    local_hash, remote_hash, base_hash = compare_hashes(repo, sudo_user)
+        _ = run_git_command(repo, ["fetch"], prefix, timeout=30)
+    local_hash, remote_hash, base_hash = compare_hashes(repo, prefix)
     if local_hash == remote_hash:
-        # Always check if sudo_user is set as it might not have access to file.
-        if sudo_user or (repo / ".gitmodules").is_file():
+        # Only the target user may have access to the worktree.
+        if prefix or (repo / ".gitmodules").is_file():
             submodules = run_git_command(
-                repo, ["submodule", "status", "--recursive"], sudo_user=sudo_user
+                repo, ["submodule", "status", "--recursive"], prefix
             )
             if any(line.startswith(("+", "-")) for line in submodules.splitlines()):
                 return LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE
@@ -201,17 +210,15 @@ def fetch_and_compare(
         return LocalRemoteStatus.DIVERGED
 
 
-def has_remote(repo: Path, sudo_user: str | None, push: bool = False) -> RemoteType:
-    remote = run_git_command(repo, ["remote"], sudo_user=sudo_user)
+def has_remote(repo: Path, prefix: Sequence[str], push: bool = False) -> RemoteType:
+    remote = run_git_command(repo, ["remote"], prefix)
     remote = remote.strip()
     if len(remote) == 0:
         return RemoteType.NONE
     if not push:
-        url = run_git_command(repo, ["remote", "get-url", remote], sudo_user=sudo_user)
+        url = run_git_command(repo, ["remote", "get-url", remote], prefix)
     else:
-        url = run_git_command(
-            repo, ["remote", "get-url", "--push", remote], sudo_user=sudo_user
-        )
+        url = run_git_command(repo, ["remote", "get-url", "--push", remote], prefix)
     # ignore http(s) remotes
     if url.startswith("http"):
         return RemoteType.HTTP
@@ -220,10 +227,8 @@ def has_remote(repo: Path, sudo_user: str | None, push: bool = False) -> RemoteT
     return RemoteType.UNKNOWN
 
 
-def get_status(repo: Path, sudo_user: str | None) -> tuple[int, int]:
-    status_str = run_git_command(
-        repo, ["status", "--porcelain=v1"], sudo_user=sudo_user
-    )
+def get_status(repo: Path, prefix: Sequence[str]) -> tuple[int, int]:
+    status_str = run_git_command(repo, ["status", "--porcelain=v1"], prefix)
     untracked = 0
     staged = 0
     for line in status_str.split("\n"):
@@ -276,7 +281,7 @@ def repo_names_handle(repo_names: list[str], config: UserConfigType) -> None:
 def status(
     config: UserConfigType,
     repo_names: list[str],
-    current_uid: int,
+    privilege_command: PrivilegeCommand,
     no_fetch: bool,
     threads: int,
     # (dirty_template_path, clean_template_path)
@@ -292,21 +297,21 @@ def status(
         remote_str = "?"
 
         try:
-            sudo_user = get_sudo_user(repo, current_uid)
-            untracked, staged = get_status(repo_path, sudo_user)
+            prefix = privilege_command.prefix(repo, motd=motd_paths is not None)
+            untracked, staged = get_status(repo_path, prefix)
             if untracked or staged:
                 status_str = f"❗ {staged} staged, {untracked} untracked"
             else:
                 status_str = "✅ clean"
 
             # get remote info
-            remote = has_remote(repo_path, sudo_user)
+            remote = has_remote(repo_path, prefix)
             if remote == RemoteType.NONE:
                 remote_str = "N/A"
             elif remote == RemoteType.UNKNOWN:
                 remote_str = "Unknown"
             else:
-                lrstatus = fetch_and_compare(repo_path, sudo_user, not no_fetch)
+                lrstatus = fetch_and_compare(repo_path, prefix, not no_fetch)
                 msg = ""
                 if lrstatus == LocalRemoteStatus.UP_TO_DATE:
                     msg = "✅ up to date"
@@ -349,52 +354,54 @@ def status(
 
 def commit(
     repo: InnerUserConfigType,
-    current_uid: int,
+    privilege_command: PrivilegeCommand,
     user_name: str,
     user_email: str,
     args: list[str],
 ) -> None:
     try:
-        sudo_user = get_sudo_user(repo, current_uid)
+        prefix = privilege_command.prefix(repo)
         repo_path = Path(repo["path"])
         # commit
-        run_git_command(repo_path, ["add", "."], sudo_user=sudo_user)
+        run_git_command(repo_path, ["add", "."], prefix)
         run_git_command_raw(
             repo_path,
             get_user_args(user_name, user_email) + ["commit"] + args,
-            sudo_user=sudo_user,
+            prefix,
         )
     except GitRuntimeError as e:
         print(e)
         sys.exit(1)
 
 
-def update(config: UserConfigType, current_uid: int, threads: int) -> None:
+def update(
+    config: UserConfigType, privilege_command: PrivilegeCommand, threads: int
+) -> None:
     def update_single(repo_name: str) -> None:
         def update_submodules() -> None:
             run_git_command(
-                repo_path, ["submodule", "update", "--init", "--recursive"], sudo_user
+                repo_path, ["submodule", "update", "--init", "--recursive"], prefix
             )
 
         try:
             repo = config[repo_name]
-            sudo_user = get_sudo_user(repo, current_uid)
+            prefix = privilege_command.prefix(repo)
             repo_path = Path(repo["path"])
-            push_remote = has_remote(repo_path, sudo_user, push=True)
-            lrstatus = fetch_and_compare(repo_path, sudo_user)
+            push_remote = has_remote(repo_path, prefix, push=True)
+            lrstatus = fetch_and_compare(repo_path, prefix)
             if lrstatus == LocalRemoteStatus.UP_TO_DATE:
                 return
             elif lrstatus == LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE:
                 update_submodules()
             elif lrstatus == LocalRemoteStatus.NEEDS_PULL:
-                run_git_command(repo_path, ["pull"], sudo_user=sudo_user)
+                run_git_command(repo_path, ["pull"], prefix)
                 update_submodules()
                 print(f"Pulled {repo_path}")
             elif lrstatus == LocalRemoteStatus.NEEDS_PUSH:
                 if push_remote == RemoteType.HTTP:
                     print(f"Repo {repo_path} has HTTP remote, skipping push")
                     return
-                run_git_command(repo_path, ["push"], sudo_user=sudo_user)
+                run_git_command(repo_path, ["push"], prefix)
                 print(f"Pushed {repo_path}")
             elif lrstatus == LocalRemoteStatus.DIVERGED:
                 print(f"Repo {repo_path} has diverged (requires manual intervention)")
@@ -407,33 +414,33 @@ def update(config: UserConfigType, current_uid: int, threads: int) -> None:
 
 def vcs(
     repo: InnerUserConfigType,
-    current_uid: int,
+    privilege_command: PrivilegeCommand,
     user_name: str,
     user_email: str,
     args: list[str],
 ) -> None:
     try:
-        sudo_user = get_sudo_user(repo, current_uid)
+        prefix = privilege_command.prefix(repo)
         repo_path = Path(repo["path"])
         run_git_command_raw(
             repo_path,
             get_user_args(user_name, user_email) + args,
-            sudo_user=sudo_user,
+            prefix,
         )
     except GitRuntimeError as e:
         print(e)
         sys.exit(1)
 
 
-def diff(repo: InnerUserConfigType, current_uid: int) -> None:
+def diff(repo: InnerUserConfigType, privilege_command: PrivilegeCommand) -> None:
     try:
-        sudo_user = get_sudo_user(repo, current_uid)
+        prefix = privilege_command.prefix(repo)
         repo_path = Path(repo["path"])
         # 1. Show git status output
-        run_git_command_raw(repo_path, ["status"], sudo_user=sudo_user)
+        run_git_command_raw(repo_path, ["status"], prefix)
         input("Press enter to show `git diff HEAD`")
         # 2. Show git diff HEAD output
-        run_git_command_raw(repo_path, ["diff", "HEAD"], sudo_user=sudo_user)
+        run_git_command_raw(repo_path, ["diff", "HEAD"], prefix)
     except GitRuntimeError as e:
         print(e)
         sys.exit(1)
@@ -472,13 +479,6 @@ def handle_user_config() -> tuple[str, str]:
 
 
 def main(args: argparse.Namespace) -> None:
-    current_uid = os.getuid()
-    if args.command != "motd":
-        user_email, user_name = handle_user_config()
-    else:
-        # Make type checker happy
-        user_email, user_name = "", ""
-
     if not args.config.exists():
         print(f"Global config file {args.config} not found")
         sys.exit(1)
@@ -492,14 +492,31 @@ def main(args: argparse.Namespace) -> None:
         git_keeper_config = {}
     else:
         git_keeper_config = dict(parser.items(".config"))
+    tool = git_keeper_config.get("privilege-command", "sudo")
+    try:
+        privilege_command = PrivilegeCommand(tool)
+    except ValueError:
+        choices = ", ".join(item.value for item in PrivilegeCommand)
+        sys.exit(f"Invalid privilege-command {tool!r}. Choose from {choices}.")
+
+    if args.command != "motd":
+        user_email, user_name = handle_user_config()
+    else:
+        # Make type checker happy
+        user_email, user_name = "", ""
+
     # check if config is valid
     config: UserConfigType = {}
     for repo_name, repo_config in _config.items():
         if repo_name == ".":
             print("A repo name of . is unsupported.")
             continue
+        path = Path(repo_config["path"])
+        # run0 starts in /, so interpret relative paths before switching users.
+        if args.command != "motd" and privilege_command == PrivilegeCommand.RUN0:
+            path = path.absolute()
         config[repo_name] = {
-            "path": Path(repo_config["path"]),
+            "path": path,
             "user": repo_config.get("user") or None,
         }
         # sometimes the path in config, or cwd toplevel get, could be a symlink...
@@ -524,7 +541,7 @@ def main(args: argparse.Namespace) -> None:
         status(
             config,
             repo_names,
-            current_uid,
+            privilege_command,
             no_fetch,
             threads,
         )
@@ -549,7 +566,7 @@ def main(args: argparse.Namespace) -> None:
         status(
             config,
             all_repos,
-            current_uid,
+            privilege_command,
             no_fetch=True,
             threads=threads,
             motd_paths=(tmpl_dirty_path, tmpl_clean_path),
@@ -559,7 +576,7 @@ def main(args: argparse.Namespace) -> None:
         repo_name_check(repo_name, config)
 
         repo = config[repo_name]
-        commit(repo, current_uid, user_name, user_email, args.args)
+        commit(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "update":
         repo_names = args.repos
         repo_names_handle(repo_names, config)
@@ -569,7 +586,7 @@ def main(args: argparse.Namespace) -> None:
             for repo_name in repo_names:
                 new_config[repo_name] = config[repo_name]
             config = new_config
-        update(config, current_uid, threads)
+        update(config, privilege_command, threads)
     elif args.command == "vcs":
         repo_name = args.repo
         repo_name_check(repo_name, config)
@@ -580,7 +597,7 @@ def main(args: argparse.Namespace) -> None:
         # if you're inside somedir/ and don't change cwd here, git would not work as expected.
         if repo_name == ".":
             repo["path"] = Path.cwd()
-        vcs(repo, current_uid, user_name, user_email, args.args)
+        vcs(repo, privilege_command, user_name, user_email, args.args)
     elif args.command == "ls":
         print("\n".join(config.keys()))
     elif args.command == "diff":
@@ -588,7 +605,7 @@ def main(args: argparse.Namespace) -> None:
         repo_name_check(repo_name, config)
 
         repo = config[repo_name]
-        diff(repo, current_uid)
+        diff(repo, privilege_command)
 
 
 if __name__ == "__main__":

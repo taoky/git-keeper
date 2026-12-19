@@ -1,5 +1,7 @@
 [.config]
-# .config is a special case that used to configure git-keeper itself
+# Use sudo (default), doas or run0 to switch users.
+# Motd service uses root, so would always uses runuser.
+privilege-command = sudo
 motd-template-dirty = /etc/git-keeper.d/motd-dirty.tmpl
 motd-template-clean = /etc/git-keeper.d/motd-clean.tmpl
 

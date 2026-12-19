@@ -89,7 +89,9 @@ sudo find / -name .git -type d -xdev 2>/dev/null
 
 ```ini
 [.config]
-# .config is a special case that used to configure git-keeper itself
+# Use sudo (default), doas or run0 to switch users.
+# Motd service uses root, so would always uses runuser.
+privilege-command = sudo
 motd-template-dirty = /etc/git-keeper.d/motd-dirty.tmpl
 motd-template-clean = /etc/git-keeper.d/motd-clean.tmpl
 
@@ -116,7 +118,7 @@ name = example
 
 git-keeper would ask your email if the file does not exist, and use username as name. You could override them in the config file. If `~/.git-keeper.conf` does not exist, git-keeper would try reading `~/.gitconfig` to see if `user.email` is set, and use it and `user.name` (or username).
 
-Note that if you use `sudo` to run git-keeper, it would still use the config file in the home directory of the user (instead of root) who runs it.
+When you launch git-keeper through `sudo`, `doas` or `run0`, it reads the original caller’s configuration regardless of the configured `privilege-command`.
 
 ## Practice of SSH deploy key
 
