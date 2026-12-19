@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
 from string import Template
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 __VERSION__ = "0.20251024.0-1"
 
@@ -185,18 +185,41 @@ class LocalRemoteStatus(Enum):
     NEEDS_SUBMODULE_UPDATE = 5
 
 
-class RemoteType(Enum):
-    SSH = 1
-    HTTP = 2
-    NONE = 3
-    UNKNOWN = 4
+class BranchRemotes(NamedTuple):
+    upstream: str
+    push: str
+
+
+def get_branch_remotes(repo: Path, prefix: Sequence[str]) -> BranchRemotes | None:
+    if not run_git_command(repo, ["remote"], prefix).strip():
+        return None
+
+    branch = run_git_command(repo, ["branch", "--show-current"], prefix).strip()
+    if not branch:
+        raise GitRuntimeError(f"Detached HEAD in {repo}, cannot determine upstream", 1)
+
+    # Let Git resolve branch.<name>.pushRemote and remote.pushDefault.
+    remotes = run_git_command(
+        repo,
+        [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(upstream:remotename)%00%(push:remotename)",
+            f"refs/heads/{branch}",
+        ],
+        prefix,
+    )
+    upstream, _, push = remotes.rstrip("\n").partition("\0")
+    if not upstream:
+        raise GitRuntimeError(f"No upstream configured for {branch} in {repo}", 1)
+    return BranchRemotes(upstream, push or upstream)
 
 
 def fetch_and_compare(
-    repo: Path, prefix: Sequence[str], fetch: bool = True
+    repo: Path, prefix: Sequence[str], upstream: str, fetch: bool = True
 ) -> LocalRemoteStatus:
     if fetch:
-        _ = run_git_command(repo, ["fetch"], prefix, timeout=30)
+        run_git_command(repo, ["fetch", "--", upstream], prefix, timeout=30)
     local_hash, remote_hash, base_hash = compare_hashes(repo, prefix)
     if local_hash == remote_hash:
         # Only the target user may have access to the worktree.
@@ -215,21 +238,13 @@ def fetch_and_compare(
         return LocalRemoteStatus.DIVERGED
 
 
-def has_remote(repo: Path, prefix: Sequence[str], push: bool = False) -> RemoteType:
-    remote = run_git_command(repo, ["remote"], prefix)
-    remote = remote.strip()
-    if len(remote) == 0:
-        return RemoteType.NONE
-    if not push:
-        url = run_git_command(repo, ["remote", "get-url", remote], prefix)
-    else:
-        url = run_git_command(repo, ["remote", "get-url", "--push", remote], prefix)
-    # ignore http(s) remotes
-    if url.startswith("http"):
-        return RemoteType.HTTP
-    if url.startswith("git@"):
-        return RemoteType.SSH
-    return RemoteType.UNKNOWN
+def has_http_push_url(repo: Path, prefix: Sequence[str], remote: str) -> bool:
+    urls = run_git_command(
+        repo, ["remote", "get-url", "--push", "--all", "--", remote], prefix
+    )
+    return any(
+        url.lower().startswith(("http://", "https://")) for url in urls.splitlines()
+    )
 
 
 def get_status(repo: Path, prefix: Sequence[str]) -> tuple[int, int]:
@@ -309,14 +324,13 @@ def status(
             else:
                 status_str = "✅ clean"
 
-            # get remote info
-            remote = has_remote(repo_path, prefix)
-            if remote == RemoteType.NONE:
+            remotes = get_branch_remotes(repo_path, prefix)
+            if remotes is None:
                 remote_str = "N/A"
-            elif remote == RemoteType.UNKNOWN:
-                remote_str = "Unknown"
             else:
-                lrstatus = fetch_and_compare(repo_path, prefix, not no_fetch)
+                lrstatus = fetch_and_compare(
+                    repo_path, prefix, remotes.upstream, not no_fetch
+                )
                 msg = ""
                 if lrstatus == LocalRemoteStatus.UP_TO_DATE:
                     msg = "✅ up to date"
@@ -396,24 +410,30 @@ def update(
             repo = config[repo_name]
             prefix = privilege_command.prefix(repo)
             repo_path = Path(repo["path"])
-            push_remote = has_remote(repo_path, prefix, push=True)
-            lrstatus = fetch_and_compare(repo_path, prefix)
+            remotes = get_branch_remotes(repo_path, prefix)
+            if remotes is None:
+                return True
+            lrstatus = fetch_and_compare(repo_path, prefix, remotes.upstream)
             if lrstatus == LocalRemoteStatus.UP_TO_DATE:
                 return True
             elif lrstatus == LocalRemoteStatus.NEEDS_SUBMODULE_UPDATE:
                 update_submodules()
             elif lrstatus == LocalRemoteStatus.NEEDS_PULL:
-                run_git_command(repo_path, ["pull"], prefix)
+                run_git_command(repo_path, ["pull", "--", remotes.upstream], prefix)
                 update_submodules()
                 print(f"Pulled {repo_path}")
             elif lrstatus == LocalRemoteStatus.NEEDS_PUSH:
-                if push_remote == RemoteType.HTTP:
+                if has_http_push_url(repo_path, prefix, remotes.push):
                     print(f"Repo {repo_path} has HTTP remote, skipping push")
                     return True
-                run_git_command(repo_path, ["push"], prefix)
+                run_git_command(repo_path, ["push", "--", remotes.push], prefix)
                 print(f"Pushed {repo_path}")
             elif lrstatus == LocalRemoteStatus.DIVERGED:
-                print(f"Repo {repo_path} has diverged (requires manual intervention)")
+                print(
+                    f"Repo {repo_path} has diverged (requires manual intervention)",
+                    file=sys.stderr,
+                )
+                return False
         except GitRuntimeError as e:
             print(e, file=sys.stderr)
             return False
