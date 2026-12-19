@@ -12,7 +12,7 @@ Vcs-Git: https://salsa.debian.org/taoky/git-keeper.git
 
 Package: git-keeper
 Architecture: all
-Depends: ${misc:Depends}, python3 (>= 3.9), git, sudo
+Depends: ${misc:Depends}, python3 (>= 3.10), git, sudo
 Description: Tracks specified git repos for sysadmins
  git-keeper is a tool to help sysadmins track the status of specified git
  repositories on a server. It checks if the repositories are clean (no
